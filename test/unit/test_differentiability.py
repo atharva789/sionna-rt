@@ -264,3 +264,53 @@ def test02_radio_map(param):
         loss_threshold=2e-3,
         plot_name=f"{param}_calibration_radio_map.png",
     )
+
+
+@pytest.mark.parametrize("max_depth,diffuse,device,direction", [
+    (0, False, "tx", "t"),
+    (0, False, "rx", "t"),
+    (1, False, "tx", "r"),
+    (1, False, "rx", "r"),
+    (1, True, "rx", "r"),
+])
+def test03_direction_gradients(max_depth, diffuse, device, direction):
+    """
+    The directions of departure and arrival are differentiable with respect to
+    the positions of the radio devices, both for line-of-sight paths and, on the
+    receiver side, for paths ending with a diffuse reflection. The array phases
+    of the synthetic arrays are computed from these directions.
+    """
+    positions = {"tx": [-0.3, 0.0, 0.5], "rx": [0.6, 0.2, 1.0]}
+    solver = PathSolver()
+    solver.loop_mode = "evaluated"
+
+    def azimuths(y):
+        scene = load_scene(rt.scene.simple_reflector, merge_shapes=False)
+        scene.tx_array = PlanarArray(num_rows=1, num_cols=1, pattern="iso",
+                                     polarization="V")
+        scene.rx_array = scene.tx_array
+        for name, cls in (("tx", Transmitter), ("rx", Receiver)):
+            position = mi.Point3f(*positions[name])
+            if name == device:
+                position.y = y
+            scene.add(cls(name, position=position))
+        scene.objects["reflector"].radio_material.scattering_coefficient = 0.7
+        paths = solver(scene, max_depth=max_depth, los=not diffuse,
+                       specular_reflection=False, refraction=False,
+                       diffuse_reflection=diffuse, samples_per_src=200, seed=3)
+        return paths.phi_t if direction == "t" else paths.phi_r
+
+    y0 = positions[device][1]
+    y = mi.Float(y0)
+    dr.enable_grad(y)
+    dr.backward(dr.sum(azimuths(y), axis=None))
+
+    h = 1e-3
+    plus = azimuths(mi.Float(y0 + h)).numpy()
+    minus = azimuths(mi.Float(y0 - h)).numpy()
+    assert plus.size > 0 and plus.shape == minus.shape
+    # Azimuths are compared modulo 2 pi
+    difference = np.angle(np.exp(1j * (plus - minus)))
+    finite_difference = np.sum(difference) / (2 * h)
+
+    assert np.isclose(dr.grad(y)[0], finite_difference, rtol=1e-2)

@@ -7,13 +7,16 @@
 from numbers import Integral
 
 import drjit as dr
+import mitsuba as mi
 
 from .sb_candidate_generator import SBCandidateGenerator
 from .sb_deterministic import SBDeterministicCandidateGenerator
 from .image_method import ImageMethod
 from .field_calculator import FieldCalculator
 from .paths import Paths
+from .paths_buffer import PathsBuffer
 from sionna.rt import Scene
+from sionna.rt.constants import InteractionType
 
 
 class PathSolver:
@@ -293,6 +296,10 @@ class PathSolver:
             diffraction_lit_region=diffraction_lit_region,
         )
 
+        # Differentiate the directions that depend on the radio device positions
+        self._attach_endpoint_directions(paths_buffer, src_positions,
+                                         tgt_positions)
+
         # Compute channel coefficients and delays
         paths_buffer = self._field_calculator(
             wavelength=scene.wavelength,
@@ -324,3 +331,60 @@ class PathSolver:
         )
 
         return paths
+
+    ##################################################
+    # Internal methods
+    ##################################################
+
+    def _attach_endpoint_directions(self,
+                                    paths: PathsBuffer,
+                                    src_positions: mi.Point3f,
+                                    tgt_positions: mi.Point3f) -> None:
+        r"""
+        Attaches to the AD graph the directions that depend on the positions of
+        the radio devices and are not computed by the image method
+
+        These are the directions of departure and arrival of the line-of-sight
+        paths, and the directions of arrival of the paths that end with a
+        diffuse reflection. Only the gradients of these directions are
+        modified, not their values. ``paths`` is updated in-place.
+
+        The directions of departure towards a diffuse reflection point are left
+        detached: these points move with the source, as they are obtained by
+        sampling directions from it.
+
+        :param paths: Paths buffer, after the image method
+        :param src_positions: Positions of the sources
+        :param tgt_positions: Positions of the targets
+        """
+
+        if paths.buffer_size == 0:
+            return
+
+        num_interactions = paths.num_interactions()
+        los = paths.valid & (num_interactions == 0)
+
+        diffuse, vertex = mi.Bool(False), mi.Point3f(0)
+        if paths.max_depth > 0:
+            last_type = paths.get_interaction_type(num_interactions,
+                                                   paths.valid)
+            diffuse = paths.valid & (num_interactions > 0) \
+                      & (last_type == InteractionType.DIFFUSE)
+            vertex = paths.get_vertex(num_interactions, diffuse)
+
+        active = los | diffuse
+        source = dr.gather(mi.Point3f, src_positions, paths.source_indices,
+                           los)
+        target = dr.gather(mi.Point3f, tgt_positions, paths.target_indices,
+                           active)
+
+        # The fallback direction avoids normalizing zero vectors
+        fallback = mi.Vector3f(0, 0, 1)
+        k_tx = dr.normalize(dr.select(los, mi.Vector3f(target - source),
+                                      fallback))
+        other_end = dr.select(los, source, vertex)
+        k_rx = dr.normalize(dr.select(active, mi.Vector3f(other_end - target),
+                                      fallback))
+
+        paths.set_k_tx(dr.replace_grad(paths.k_tx, k_tx), los)
+        paths.set_k_rx(dr.replace_grad(paths.k_rx, k_rx), active)
