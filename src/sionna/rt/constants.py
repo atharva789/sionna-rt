@@ -99,5 +99,10 @@ INVALID_PRIMITIVE       = np.uint32(0xFFFFFFFF)
 EPSILON_FLOAT = dr.epsilon(mi.Float) * 100.
 
 # pylint: disable=line-too-long
-#: Minimum length of a path segment [m]. Paths with a segment shorter than this threshold are discarded.
+#: Minimum length of a path segment [m]. Paths with a segment shorter than this threshold are discarded,
+#: except for segments joining two specular reflections on non-parallel surfaces (see `MAX_CORNER_COSINE`).
 MIN_SEGMENT_LENGTH = 1e-2
+
+#: Two surfaces are considered to form a corner if the absolute value of the cosine of the angle between
+#: their normals is smaller than this threshold.
+MAX_CORNER_COSINE = 0.99

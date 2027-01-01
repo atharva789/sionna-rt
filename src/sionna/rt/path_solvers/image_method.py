@@ -10,7 +10,8 @@ from typing import Tuple
 
 from sionna.rt.utils import spawn_ray_to, offset_p, first_order_diffraction_point,\
     vector_plane_reflection, point_plane_reflection, SourceExclusionBoxes
-from sionna.rt.constants import InteractionType, MIN_SEGMENT_LENGTH, EPSILON_FLOAT
+from sionna.rt.constants import InteractionType, MIN_SEGMENT_LENGTH,\
+    EPSILON_FLOAT, MAX_CORNER_COSINE
 from .paths_buffer import PathsBuffer, PathsBufferBase
 
 
@@ -493,6 +494,7 @@ class ImageMethod:
         depth = dr.full(mi.UInt, max_depth, paths.buffer_size)
         was_none = dr.full(mi.Bool, True, paths.buffer_size)
         was_diffraction = dr.full(mi.Bool, False, paths.buffer_size)
+        was_specular = dr.full(mi.Bool, False, paths.buffer_size)
         vertex = dr.copy(paths_targets)
         normal = dr.zeros(mi.Normal3f, paths.buffer_size)
         # Temporary copy to avoid write-after-read in the symbolic loop.
@@ -611,7 +613,13 @@ class ImageMethod:
             length = dr.select(should_not_intersect,
                                dr.norm(vertex - next_vertex),
                                si_scene.t)
-            valid_inter &= (length > MIN_SEGMENT_LENGTH)
+            # Two successive specular reflections close to the line in which
+            # two surfaces meet are joined by an arbitrarily short segment,
+            # which is kept if these surfaces are not (nearly) parallel
+            corner = was_specular & specular_reflection\
+                & (dr.abs(dr.dot(normal, si_scene.n)) < MAX_CORNER_COSINE)
+            valid_inter &= (length > MIN_SEGMENT_LENGTH)\
+                | (corner & (length > 0))
 
             if diffraction_enabled:
                 # In case of diffraction, then the interaction is valid only if
@@ -677,6 +685,7 @@ class ImageMethod:
                 normal = dr.select(valid_inter, si_scene.n, normal)
             was_none = dr.copy(none)
             was_diffraction = dr.copy(diffraction)
+            was_specular = dr.copy(specular_reflection)
 
         # If the candidate is valid, then update the direction of departure
         specular_chain = (sf_start_depth == 1) & valid_candidate

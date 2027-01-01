@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
+import itertools
+
 import pytest
 import numpy as np
 import mitsuba as mi
@@ -508,3 +510,59 @@ def test_diffuse_probability_compensation_unbiased():
 
     print(power_mixed, power_diffuse_only)
     assert np.isclose(power_mixed, power_diffuse_only, rtol=0.05)
+
+def _box_scene(size):
+    """Closed metallic box spanning [0, size], with two triangles per face."""
+    corners = np.array([(i, j, k) for k in (0, 1) for j in (0, 1)
+                        for i in (0, 1)]) * size
+    quads = [(0, 2, 6, 4), (1, 3, 7, 5), (0, 1, 5, 4),
+             (2, 3, 7, 6), (0, 1, 3, 2), (4, 5, 7, 6)]
+    faces = [f for a, b, c, d in quads for f in ((a, b, c), (a, c, d))]
+
+    mesh = mi.Mesh("box", len(corners), len(faces))
+    params = mi.traverse(mesh)
+    params["vertex_positions"] = mi.Float(corners.ravel().astype(np.float32))
+    params["faces"] = mi.UInt32(np.array(faces).ravel().astype(np.uint32))
+    params.update()
+
+    material = sionna.rt.RadioMaterial("box_material",
+                                       relative_permittivity=1.,
+                                       conductivity=1e7)
+    scene = load_scene()
+    scene.edit(add=sionna.rt.SceneObject(mi_mesh=mesh, name="box",
+                                         radio_material=material))
+    _iso_v_arrays(scene)
+    return scene
+
+
+@pytest.mark.parametrize("offset", [-5e-3, -1e-3, 3e-4, 1e-3, 5e-3])
+@pytest.mark.parametrize("max_depth", [2, 3])
+def test_specular_paths_close_to_corner(max_depth, offset):
+    """
+    In a box, there is one specular path per image source. This must also hold
+    if some paths are reflected by two walls very close to the line in which
+    these walls meet, i.e., if they comprise an arbitrarily short segment.
+    """
+    size = np.array([10., 10., 4.])
+    tx = np.array([2., 2., 1.])
+    # Paths run through the corner lines of the box for `offset = 0`
+    rx = np.array([7. + offset, 7., 2.5])
+
+    expected = []
+    orders = range(-max_depth, max_depth + 1)
+    for n in itertools.product(orders, repeat=3):
+        if sum(map(abs, n)) <= max_depth:
+            image = [n[i]*size[i] + (tx[i] if n[i] % 2 == 0 else size[i] - tx[i])
+                     for i in range(3)]
+            expected.append(np.linalg.norm(image - rx))
+
+    scene = _box_scene(size)
+    scene.add(Transmitter("tx", mi.Point3f(*tx.tolist())))
+    scene.add(Receiver("rx", mi.Point3f(*rx.tolist())))
+    paths = PathSolver()(scene, max_depth=max_depth, refraction=False,
+                         samples_per_src=10**6, seed=1)
+    tau = paths.tau.numpy().ravel()
+    lengths = tau[tau >= 0] * speed_of_light
+
+    assert len(lengths) == len(expected)
+    assert np.allclose(np.sort(lengths), np.sort(expected), atol=1e-3)
